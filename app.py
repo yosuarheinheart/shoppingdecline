@@ -9,6 +9,7 @@ import streamlit as st
 
 from rfmc_builder import (
     KOLOM_WAJIB, baca_events_csv, hitung_rfmc_dari_events, periode_default, ringkas_events,
+    saring_periode,
 )
 from scoring_core import (
     FITUR, LABEL_BERISIKO, LABEL_PASIF, LABEL_TIDAK_BERISIKO, THRESHOLD_RISIKO, muat_model,
@@ -116,8 +117,8 @@ def _model():
     return muat_model()
 
 
-@st.cache_data(show_spinner="Membaca berkas CSV...")
-def _baca(berkas_bytes: bytes) -> pd.DataFrame:
+@st.cache_data(show_spinner="Membaca dan membersihkan berkas CSV...")
+def _baca(berkas_bytes: bytes):
     return baca_events_csv(io.BytesIO(berkas_bytes))
 
 
@@ -153,6 +154,7 @@ with st.sidebar:
         f"<div style='font-size:.85rem;line-height:1.9;color:#9aa0ac'>"
         f"Algoritma &nbsp;<b style='color:#e8eaed'>XGBoost</b><br>"
         f"Fitur &nbsp;<b style='color:#e8eaed'>{', '.join(FITUR)}</b><br>"
+        f"Ambang batas &nbsp;<b style='color:#e8eaed'>{THRESHOLD_RISIKO:.2f}</b><br>"
         f"Pelanggan tanpa pembelian &nbsp;<b style='color:#e8eaed'>tidak diskor model</b>"
         f"</div>", unsafe_allow_html=True,
     )
@@ -180,10 +182,21 @@ if berkas is None:
         )
 else:
     try:
-        df_events = _baca(berkas.getvalue())
+        df_events, laporan_bersih = _baca(berkas.getvalue())
     except ValueError as e:
         st.error(str(e))
         st.stop()
+
+    n_terhapus = laporan_bersih[0]["tersisa"] - laporan_bersih[-1]["tersisa"]
+    with st.expander(
+        f"Pembersihan data: {n_terhapus:,} dari {laporan_bersih[0]['tersisa']:,} "
+        f"baris dihapus", expanded=n_terhapus > 0,
+    ):
+        st.caption(
+            "Langkah dan urutannya sama dengan pembersihan data saat model dilatih, "
+            "agar fitur RFMC yang dihitung sebanding dengan data latih."
+        )
+        st.dataframe(pd.DataFrame(laporan_bersih), hide_index=True, use_container_width=True)
 
     info = ringkas_events(df_events)
 
@@ -235,9 +248,19 @@ else:
         )
 
     st.write("")
+    df_periode, n_luar_periode = saring_periode(df_events, periode_awal, periode_akhir)
+    if n_luar_periode:
+        st.warning(
+            f"{n_luar_periode:,} baris event berada di luar periode analisis dan "
+            f"tidak diikutkan dalam perhitungan RFMC."
+        )
+    if len(df_periode) == 0:
+        st.error("Tidak ada event di dalam periode analisis yang dipilih.")
+        st.stop()
+
     if st.button("Hitung RFMC dan Jalankan Prediksi", type="primary"):
         with st.spinner("Menghitung fitur RFMC dari log event..."):
-            rfmc = hitung_rfmc_dari_events(df_events, periode_awal, n_hari)
+            rfmc = hitung_rfmc_dari_events(df_periode, periode_awal, n_hari)
         with st.spinner("Menjalankan prediksi..."):
             hasil = model.skor_rfmc(rfmc)
         st.session_state["hasil"] = hasil

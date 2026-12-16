@@ -63,12 +63,26 @@ def validasi_kolom_events(df: pd.DataFrame) -> list[str]:
     return [k for k in KOLOM_WAJIB if k not in df.columns]
 
 
-def baca_events_csv(sumber) -> pd.DataFrame:
-    """Baca CSV log event dan ubah event_time jadi datetime ber-timezone UTC.
+def _kosong(kolom: pd.Series) -> pd.Series:
+    """True untuk nilai NaN atau teks yang isinya hanya spasi."""
+    return kolom.isna() | (kolom.astype(str).str.strip() == "")
+
+
+def baca_events_csv(sumber) -> tuple[pd.DataFrame, list[dict]]:
+    """Baca CSV log event, bersihkan, lalu ubah event_time jadi datetime UTC.
+
+    Pembersihan mengikuti Tahap 3.1 (BAB IV Subbab 4.3.1, Tabel 4.3) dengan
+    urutan yang sama:
+        1. hapus duplikat persis pada kesembilan kolom asli
+        2. hapus baris dengan price <= 0 (price yang bukan angka ikut terhapus)
+        3. hapus baris dengan user_id dan/atau user_session kosong
+    Setelah itu baris dengan event_time yang tidak dapat diurai dibuang.
 
     Format event_time pada dataset asli adalah '2019-10-01 00:00:00 UTC'.
     Akhiran ' UTC' dibuang lebih dulu agar parsing konsisten, lalu zona waktu
     ditetapkan sebagai UTC, sama seperti data periodisasi pada Tahap 3.2.
+
+    Mengembalikan (data bersih, laporan pembersihan per langkah).
     """
     df = pd.read_csv(sumber)
     hilang = validasi_kolom_events(df)
@@ -78,20 +92,59 @@ def baca_events_csv(sumber) -> pd.DataFrame:
             f"Kolom yang dibutuhkan: {KOLOM_WAJIB}"
         )
 
+    laporan = [{"langkah": "Baris mentah", "dihapus": 0, "tersisa": len(df)}]
+
+    def catat(nama: str, sebelum: int) -> None:
+        laporan.append({"langkah": nama, "dihapus": sebelum - len(df), "tersisa": len(df)})
+
+    # Langkah 1: duplikat persis pada kesembilan kolom asli
+    n = len(df)
+    df = df.drop_duplicates(subset=KOLOM_WAJIB, keep="first")
+    catat("Hapus duplikat persis", n)
+
+    # Langkah 2: price <= 0
+    n = len(df)
+    df["price"] = pd.to_numeric(df["price"], errors="coerce")
+    df = df.loc[df["price"] > 0]
+    catat("Hapus price <= 0", n)
+
+    # Langkah 3: user_id dan/atau user_session kosong
+    n = len(df)
+    df = df.loc[~(_kosong(df["user_id"]) | _kosong(df["user_session"]))].copy()
+    catat("Hapus user_id/user_session kosong", n)
+
+    if len(df) == 0:
+        raise ValueError("Tidak ada baris yang tersisa setelah pembersihan data.")
+
+    # Tambahan khusus aplikasi: event_time yang tidak dapat diurai
+    n = len(df)
     waktu = df["event_time"].astype(str).str.replace(r"\s*UTC$", "", regex=True)
     df["event_time"] = pd.to_datetime(waktu, errors="coerce", utc=True)
+    df = df.loc[df["event_time"].notna()].copy()
+    catat("Hapus event_time tidak terbaca", n)
 
-    n_gagal = int(df["event_time"].isna().sum())
-    if n_gagal == len(df):
+    if len(df) == 0:
         raise ValueError(
             "Seluruh nilai event_time gagal diurai. Pastikan formatnya "
             "seperti '2019-10-01 00:00:00 UTC'."
         )
-    if n_gagal:
-        df = df.loc[df["event_time"].notna()].copy()
 
-    df["price"] = pd.to_numeric(df["price"], errors="coerce").fillna(0.0)
-    return df
+    return df, laporan
+
+
+def saring_periode(
+    df: pd.DataFrame, periode_awal: pd.Timestamp, periode_akhir: pd.Timestamp
+) -> tuple[pd.DataFrame, int]:
+    """Ambil event dengan periode_awal <= event_time < periode_akhir.
+
+    Setara dengan periodisasi Tahap 3.2: RFMC satu periode hanya dihitung dari
+    event di dalam periode itu. Tanpa penyaringan ini, event di luar periode
+    membuat R keluar dari rentang 0..1 dan C tidak terdefinisi.
+
+    Mengembalikan (data di dalam periode, jumlah baris yang dikeluarkan).
+    """
+    mask = (df["event_time"] >= periode_awal) & (df["event_time"] < periode_akhir)
+    return df.loc[mask].copy(), int((~mask).sum())
 
 
 def periode_default(df: pd.DataFrame) -> tuple[pd.Timestamp, pd.Timestamp]:
